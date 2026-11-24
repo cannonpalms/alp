@@ -494,7 +494,6 @@ fn estimate_encoded_size_within<T: ALPFloat>(
 ) -> Option<usize> {
     let mut tally = Tally::<T> {
         kept: None,
-        all: None,
         patch_count: 0,
     };
 
@@ -514,7 +513,13 @@ fn estimate_encoded_size_within<T: ALPFloat>(
     }
     tally.score(remainder, scaled, exponents, limit)?;
 
-    Some(tally.size(values.len()))
+    Some(tally.size(values.len(), || {
+        let mut all = None;
+        for &value in values {
+            update_bounds(&mut all, T::encode_single_unchecked(value, exponents));
+        }
+        all
+    }))
 }
 
 /// [`estimate_encoded_size_within`] for the search, which has `scaled`, the values already
@@ -533,7 +538,6 @@ fn estimate_scaled<T: ALPFloat>(
     debug_assert_eq!(values.len(), scaled.len());
     let mut tally = Tally::<T> {
         kept: None,
-        all: None,
         patch_count: 0,
     };
 
@@ -560,13 +564,27 @@ fn estimate_scaled<T: ALPFloat>(
     }
     tally.score(remainder, scaled_remainder, exponents, limit)?;
 
-    Some(tally.size(values.len()))
+    // When every value is an exception, they alone cost this much, whatever the range turns out
+    // to be.
+    if tie_loses
+        && tally.patch_count == values.len()
+        && tally.patch_count * patch_bytes::<T>() == limit
+    {
+        return None;
+    }
+    Some(tally.size(values.len(), || {
+        let inverse = T::IF10[exponents.f as usize];
+        let mut all = None;
+        for &scaled in scaled {
+            update_bounds(&mut all, (scaled * inverse).fast_round().as_int());
+        }
+        all
+    }))
 }
 
 /// The running state of scoring one pair over the sample.
 struct Tally<T: ALPFloat> {
     kept: Option<(T::ALPInt, T::ALPInt)>,
-    all: Option<(T::ALPInt, T::ALPInt)>,
     patch_count: usize,
 }
 
@@ -587,7 +605,6 @@ impl<T: ALPFloat> Tally<T> {
         let inverse = T::IF10[exponents.f as usize];
         for (&value, &scaled) in values.iter().zip(scaled) {
             let encoded = (scaled * inverse).fast_round().as_int();
-            update_bounds(&mut self.all, encoded);
             if T::decode_single(encoded, exponents).is_eq(value) {
                 update_bounds(&mut self.kept, encoded);
             } else {
@@ -612,12 +629,15 @@ impl<T: ALPFloat> Tally<T> {
         bound > limit || (tie_loses && bound == limit)
     }
 
-    /// The exact size of a pair of `len` values, once all of them are scored.
+    /// The exact size of a pair of `len` values, once all of them are scored. `all` computes the
+    /// range of every encoded value, kept or not.
+    ///
+    /// `encode` fills patched slots within the kept range, unless every value is patched, which
+    /// is rare enough to take that range in a second pass instead of tracking it for every value.
     #[inline(always)]
-    fn size(&self, len: usize) -> usize {
-        // `encode` fills patched slots within the kept range, unless every value is patched.
+    fn size(&self, len: usize, all: impl FnOnce() -> Option<(T::ALPInt, T::ALPInt)>) -> usize {
         let range = if self.patch_count == len {
-            self.all
+            all()
         } else {
             self.kept
         };
