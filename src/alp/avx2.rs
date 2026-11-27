@@ -24,9 +24,10 @@ const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
 /// The slices stay memory-safe if their lengths differ, since scoring stops at the shorter, but
 /// then the size means nothing.
 ///
-/// Only `private::Sealed::pair_scorer` calls this, and only after it has found that the CPU
-/// supports AVX2.
+/// Only `private::Sealed::pair_scorer` and [`search`] call this, and only after the CPU is known
+/// to support AVX2.
 #[target_feature(enable = "avx2")]
+#[inline]
 pub(super) fn score_pair(
     values: &[f64],
     scaled: &[f64],
@@ -56,6 +57,24 @@ pub(super) fn score_pair(
     let mut seen = unsafe { lanes.seen() };
     score_tail(&mut seen, remainder, scaled_remainder, scale, limit)?;
     Some(seen.size(len))
+}
+
+/// [`super::search_sample`] over [`score_pair`], with AVX2 enabled for the whole search, so that
+/// the scorer can be inlined into it instead of being called for every pair.
+///
+/// A build that enables AVX2 everywhere inlines the scorer into the search as it is, so it does
+/// not have this function.
+///
+/// Only `private::Sealed::search_vectorized` calls this, and only after it has found that the CPU
+/// supports AVX2.
+#[cfg(not(target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+pub(super) fn search(sample: &[f64], hint: Option<Exponents>) -> Exponents {
+    // The closure takes on this function's instructions, so it may call the scorer.
+    let score = |values: &[f64], scaled: &[f64], exponents, limit, tie_loses| {
+        score_pair(values, scaled, exponents, limit, tie_loses)
+    };
+    super::search_sample(sample, hint, score)
 }
 
 fn widen(range: &mut Range, value: f64) {

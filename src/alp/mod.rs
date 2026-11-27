@@ -55,6 +55,8 @@ type PairScorer<T> = fn(&[T], &[T], Exponents, usize, bool) -> Option<usize>;
 const PAIR_SCORER_MIN_LEN: usize = 24;
 
 mod private {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    use super::Exponents;
     use super::PairScorer;
 
     pub trait Sealed: Sized {
@@ -67,11 +69,32 @@ mod private {
         fn pair_scorer() -> Option<PairScorer<Self>> {
             None
         }
+
+        /// Searches the pairs over `sample` with this type's vectorized scorer inside a function
+        /// that has the scorer's instructions enabled, if the type has such a function and the
+        /// CPU supports it.
+        ///
+        /// A scorer whose instructions the build does not enable everywhere cannot be inlined
+        /// into the search, and is then a call for every pair. Inside such a function it can
+        /// be. A build that enables them everywhere has no need of the function and no such
+        /// search.
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        fn search_vectorized(_sample: &[Self], _hint: Option<Exponents>) -> Option<Exponents> {
+            None
+        }
     }
 
     impl Sealed for f32 {}
 
     impl Sealed for f64 {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        fn search_vectorized(sample: &[f64], hint: Option<Exponents>) -> Option<Exponents> {
+            std::arch::is_x86_feature_detected!("avx2").then(|| {
+                // SAFETY: the CPU supports AVX2.
+                unsafe { super::avx2::search(sample, hint) }
+            })
+        }
+
         fn pair_scorer() -> Option<PairScorer<Self>> {
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx2") {
@@ -511,6 +534,7 @@ fn search_exponents<T: ALPFloat>(values: &[T], hint: Option<Exponents>) -> Expon
 /// sampled values the scorer is used for.
 ///
 /// Each path gets its own copy of the search, so that the scalar path pays nothing for the choice.
+/// A type with its own vectorized search function runs the scorer there instead.
 fn search_exponents_with<T: ALPFloat>(
     values: &[T],
     hint: Option<Exponents>,
@@ -521,7 +545,14 @@ fn search_exponents_with<T: ALPFloat>(
     let (sample, len) = gather_interleaved(values, &plan);
     let sample = distinct_prefix(&sample[..len]);
     match scorer.filter(|_| sample.len() >= scorer_min_len) {
-        Some(score) => search_sample(sample, hint, score),
+        Some(score) => {
+            // Only such a build has the function, and no other build compiles this.
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+            if let Some(exponents) = T::search_vectorized(sample, hint) {
+                return exponents;
+            }
+            search_sample(sample, hint, score)
+        }
         None => search_sample(sample, hint, estimate_scaled::<T>),
     }
 }
@@ -541,6 +572,13 @@ fn distinct_prefix<T: ALPFloat>(sample: &[T]) -> &[T] {
 }
 
 /// Searches the pairs over `sample`, which holds at most [`SAMPLE_SIZE`] values.
+///
+/// Where the AVX2 search has a function of its own, this is always inlined, so that the copy in
+/// that function is compiled with AVX2. No other build is told how to inline it.
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "avx2")),
+    inline(always)
+)]
 fn search_sample<T: ALPFloat>(
     sample: &[T],
     hint: Option<Exponents>,
