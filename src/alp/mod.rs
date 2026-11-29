@@ -458,58 +458,73 @@ fn estimate_encoded_size_within<T: ALPFloat>(
     exponents: Exponents,
     limit: usize,
 ) -> Option<usize> {
-    // `encode` fills patched slots within the kept range, unless every value is patched.
-    let mut kept: Option<(T::ALPInt, T::ALPInt)> = None;
-    let mut all: Option<(T::ALPInt, T::ALPInt)> = None;
-    let mut patch_count = 0usize;
+    let mut tally = Tally::<T> {
+        kept: None,
+        all: None,
+        patch_count: 0,
+    };
 
     let (chunks, remainder) = values.as_chunks::<8>();
     for chunk in chunks {
-        for &value in chunk {
+        tally.score(chunk, exponents, limit)?;
+        // Check after each full chunk to avoid paying for range scoring at every sample.
+        if tally.exceeds(values.len(), limit) {
+            return None;
+        }
+    }
+    tally.score(remainder, exponents, limit)?;
+
+    Some(tally.size(values.len()))
+}
+
+/// The running state of scoring one pair over the sample.
+struct Tally<T: ALPFloat> {
+    kept: Option<(T::ALPInt, T::ALPInt)>,
+    all: Option<(T::ALPInt, T::ALPInt)>,
+    patch_count: usize,
+}
+
+impl<T: ALPFloat> Tally<T> {
+    /// Scores `values`, returning `None` once the exceptions alone cost more than `limit`.
+    #[inline(always)]
+    fn score(&mut self, values: &[T], exponents: Exponents, limit: usize) -> Option<()> {
+        for &value in values {
             let encoded = T::encode_single_unchecked(value, exponents);
-            update_bounds(&mut all, encoded);
+            update_bounds(&mut self.all, encoded);
             if T::decode_single(encoded, exponents).is_eq(value) {
-                update_bounds(&mut kept, encoded);
+                update_bounds(&mut self.kept, encoded);
             } else {
-                patch_count += 1;
-                if patch_count * patch_bytes::<T>() > limit {
+                self.patch_count += 1;
+                if self.patch_count * patch_bytes::<T>() > limit {
                     return None;
                 }
             }
         }
-        // Once any value round-trips, the final range includes all kept values seen so far.
-        // Its bit width and the patch count can only grow. Check after each full chunk to
-        // avoid paying for range scoring at every sample, and never reject a possible tie.
-        if limit != usize::MAX
-            && kept.is_some()
-            && encoded_bytes_for_range(values.len(), kept) + patch_count * patch_bytes::<T>()
+        Some(())
+    }
+
+    /// Whether the final size must exceed `limit`. Once any value round-trips, the final range
+    /// includes all kept values seen so far. Its bit width and the patch count can only grow.
+    /// Never rejects a possible tie.
+    #[inline(always)]
+    fn exceeds(&self, len: usize, limit: usize) -> bool {
+        limit != usize::MAX
+            && self.kept.is_some()
+            && encoded_bytes_for_range(len, self.kept) + self.patch_count * patch_bytes::<T>()
                 > limit
-        {
-            return None;
-        }
     }
 
-    for &value in remainder {
-        let encoded = T::encode_single_unchecked(value, exponents);
-        update_bounds(&mut all, encoded);
-        if T::decode_single(encoded, exponents).is_eq(value) {
-            update_bounds(&mut kept, encoded);
+    /// The exact size of a pair of `len` values, once all of them are scored.
+    #[inline(always)]
+    fn size(&self, len: usize) -> usize {
+        // `encode` fills patched slots within the kept range, unless every value is patched.
+        let range = if self.patch_count == len {
+            self.all
         } else {
-            patch_count += 1;
-            if patch_count * patch_bytes::<T>() > limit {
-                return None;
-            }
-        }
+            self.kept
+        };
+        encoded_bytes_for_range(len, range) + self.patch_count * patch_bytes::<T>()
     }
-
-    let range = if patch_count == values.len() {
-        all
-    } else {
-        kept
-    };
-
-    let encoded_bytes = encoded_bytes_for_range(values.len(), range);
-    Some(encoded_bytes + patch_count * patch_bytes::<T>())
 }
 
 /// Encodes one chunk into `encoded_output`, which covers the whole array: elements before
