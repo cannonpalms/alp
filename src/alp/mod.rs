@@ -183,12 +183,24 @@ pub trait ALPFloat: private::Sealed + Float + Display + 'static {
             *slot = value;
         }
         let sample = &sample[..plan.count()];
+        // `sample[i] * 10^e`, which every pair with the same `e` shares. `consider` is never
+        // called with `e == 0`, so its first call fills this.
+        let mut scaled = [Self::zero(); SAMPLE_SIZE];
+        let scaled = &mut scaled[..sample.len()];
+        let mut scaled_e = 0;
 
         let mut best_exp = Exponents { e: 0, f: 0 };
         let mut best_nbytes = Self::estimate_encoded_size_for_exponents(sample, best_exp);
 
         let mut consider = |exp: Exponents| {
-            let Some(size) = estimate_encoded_size_within(sample, exp, best_nbytes) else {
+            if scaled_e != exp.e {
+                let power = Self::F10[exp.e as usize];
+                for (scaled, &value) in scaled.iter_mut().zip(sample) {
+                    *scaled = value * power;
+                }
+                scaled_e = exp.e;
+            }
+            let Some(size) = estimate_scaled(sample, scaled, exp, best_nbytes) else {
                 return;
             };
             let digits = exp.e - exp.f;
@@ -464,15 +476,51 @@ fn estimate_encoded_size_within<T: ALPFloat>(
         patch_count: 0,
     };
 
+    let power = T::F10[exponents.e as usize];
     let (chunks, remainder) = values.as_chunks::<8>();
     for chunk in chunks {
-        tally.score(chunk, exponents, limit)?;
+        tally.score(chunk, &chunk.map(|value| value * power), exponents, limit)?;
         // Check after each full chunk to avoid paying for range scoring at every sample.
         if tally.exceeds(values.len(), limit) {
             return None;
         }
     }
-    tally.score(remainder, exponents, limit)?;
+    let mut scaled = [T::zero(); 8];
+    let scaled = &mut scaled[..remainder.len()];
+    for (scaled, &value) in scaled.iter_mut().zip(remainder) {
+        *scaled = value * power;
+    }
+    tally.score(remainder, scaled, exponents, limit)?;
+
+    Some(tally.size(values.len()))
+}
+
+/// [`estimate_encoded_size_within`] for the search, which has `scaled`, the values already
+/// multiplied by `10^e`, so that the pairs sharing an `e` can reuse one scaling.
+#[inline]
+fn estimate_scaled<T: ALPFloat>(
+    values: &[T],
+    scaled: &[T],
+    exponents: Exponents,
+    limit: usize,
+) -> Option<usize> {
+    debug_assert_eq!(values.len(), scaled.len());
+    let mut tally = Tally::<T> {
+        kept: None,
+        all: None,
+        patch_count: 0,
+    };
+
+    let (chunks, remainder) = values.as_chunks::<8>();
+    let (scaled_chunks, scaled_remainder) = scaled.as_chunks::<8>();
+    for (chunk, scaled) in chunks.iter().zip(scaled_chunks) {
+        tally.score(chunk, scaled, exponents, limit)?;
+        // Check after each full chunk to avoid paying for range scoring at every sample.
+        if tally.exceeds(values.len(), limit) {
+            return None;
+        }
+    }
+    tally.score(remainder, scaled_remainder, exponents, limit)?;
 
     Some(tally.size(values.len()))
 }
@@ -485,11 +533,22 @@ struct Tally<T: ALPFloat> {
 }
 
 impl<T: ALPFloat> Tally<T> {
-    /// Scores `values`, returning `None` once the exceptions alone cost more than `limit`.
+    /// Scores `values`, given each of them multiplied by `10^e` in `scaled`, returning `None`
+    /// once the exceptions alone cost more than `limit`.
+    ///
+    /// Multiplying by `10^-f` afterwards rounds exactly as [`ALPFloat::encode_single_unchecked`]
+    /// does, which multiplies by `10^e` first and `10^-f` second.
     #[inline(always)]
-    fn score(&mut self, values: &[T], exponents: Exponents, limit: usize) -> Option<()> {
-        for &value in values {
-            let encoded = T::encode_single_unchecked(value, exponents);
+    fn score(
+        &mut self,
+        values: &[T],
+        scaled: &[T],
+        exponents: Exponents,
+        limit: usize,
+    ) -> Option<()> {
+        let inverse = T::IF10[exponents.f as usize];
+        for (&value, &scaled) in values.iter().zip(scaled) {
+            let encoded = (scaled * inverse).fast_round().as_int();
             update_bounds(&mut self.all, encoded);
             if T::decode_single(encoded, exponents).is_eq(value) {
                 update_bounds(&mut self.kept, encoded);
