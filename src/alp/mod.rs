@@ -466,11 +466,11 @@ fn search_exponents<T: ALPFloat>(values: &[T], hint: Option<Exponents>) -> Expon
     let hint = hint.filter(|h| h.e < T::MAX_EXPONENT && h.f <= h.e && h.e != 0);
     let plan = SamplePlan::subsample(values.len(), SAMPLE_SIZE, SAMPLE_BLOCK);
     let (sample, len) = gather_interleaved(values, &plan);
-    let sample = &sample[..len];
+    let sample = distinct_prefix(&sample[..len]);
     // `sample[i] * 10^e`, which every pair with the same `e` shares. `consider` is never called
     // with `e == 0`, so its first call fills this.
     let mut scaled = [T::zero(); SAMPLE_SIZE];
-    let scaled = &mut scaled[..len];
+    let scaled = &mut scaled[..sample.len()];
     let mut scaled_e = 0;
 
     let mut best_exp = Exponents { e: 0, f: 0 };
@@ -526,6 +526,20 @@ fn search_exponents<T: ALPFloat>(values: &[T], hint: Option<Exponents>) -> Expon
     }
 
     best_exp
+}
+
+/// The first value alone if every value of `sample` has the same bits, and all of `sample`
+/// otherwise.
+///
+/// When the values are all the same, a pair either encodes every one of them or none. Its size
+/// is then zero, or the exception bytes of one value times the count, so the pairs compare and
+/// tie the same way on one value as on all of them, and the search finds the same pair.
+#[inline]
+fn distinct_prefix<T: ALPFloat>(sample: &[T]) -> &[T] {
+    match sample.split_first() {
+        Some((&first, rest)) if rest.iter().all(|value| value.is_eq(first)) => &sample[..1],
+        _ => sample,
+    }
 }
 
 /// Returns the exact estimate, or `None` once a lower bound exceeds `limit`.
@@ -1193,6 +1207,22 @@ mod tests {
                     let f32s: Vec<f32> = values.iter().map(|&v| v as f32).collect();
                     check_search_matches_frozen(&f32s, &format!("f32, {context}"));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn search_matches_frozen_search_on_constant_inputs() {
+        let mut rng = Lcg::new();
+        let mut values = SPECIALS.to_vec();
+        values.extend([0.0, 1.0, 0.1, 123.456, 1.0 / 3.0, 5e-324]);
+        values.extend((0..200).map(|_| decimal(&mut rng)));
+        for value in values {
+            for len in [2, 3, 8, 9, 63, 64, 65, 1000] {
+                let context = format!("{len} copies of {value:?}");
+                check_search_matches_frozen(&vec![value; len], &format!("f64, {context}"));
+                check_search_matches_frozen(&vec![value as f32; len], &format!("f32, {context}"));
+                check_hints_do_not_change_the_search(&vec![value; len], &context);
             }
         }
     }
