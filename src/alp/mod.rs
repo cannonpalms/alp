@@ -7,6 +7,8 @@ use std::mem::{MaybeUninit, size_of, transmute, transmute_copy};
 /// Maximum number of values examined per candidate exponent pair.
 const SAMPLE_SIZE: usize = 64;
 const SAMPLE_BLOCK: usize = 8;
+/// Values scored before the first range check of a pair.
+const EARLY_CHECK: usize = 4;
 
 /// The number of values encoded per chunk.
 ///
@@ -178,15 +180,12 @@ pub trait ALPFloat: private::Sealed + Float + Display + 'static {
     #[inline]
     fn find_best_exponents(values: &[Self]) -> Exponents {
         let plan = SamplePlan::subsample(values.len(), SAMPLE_SIZE, SAMPLE_BLOCK);
-        let mut sample = [Self::zero(); SAMPLE_SIZE];
-        for (slot, &value) in sample.iter_mut().zip(plan.iter(values)) {
-            *slot = value;
-        }
-        let sample = &sample[..plan.count()];
+        let (sample, len) = gather_interleaved(values, &plan);
+        let sample = &sample[..len];
         // `sample[i] * 10^e`, which every pair with the same `e` shares. `consider` is never
         // called with `e == 0`, so its first call fills this.
         let mut scaled = [Self::zero(); SAMPLE_SIZE];
-        let scaled = &mut scaled[..sample.len()];
+        let scaled = &mut scaled[..len];
         let mut scaled_e = 0;
 
         let mut best_exp = Exponents { e: 0, f: 0 };
@@ -200,18 +199,16 @@ pub trait ALPFloat: private::Sealed + Float + Display + 'static {
                 }
                 scaled_e = exp.e;
             }
-            let Some(size) = estimate_scaled(sample, scaled, exp, best_nbytes) else {
-                return;
-            };
             let digits = exp.e - exp.f;
             let best_digits = best_exp.e - best_exp.f;
             // Break size ties by fewer retained decimal digits, then the identity
             // candidate (e=f=0), otherwise the largest exponent.
-            if size < best_nbytes
-                || (size == best_nbytes
-                    && (digits < best_digits
-                        || (digits == best_digits && best_exp.e != 0 && exp.e > best_exp.e)))
-            {
+            let wins_tie = digits < best_digits
+                || (digits == best_digits && best_exp.e != 0 && exp.e > best_exp.e);
+            let Some(size) = estimate_scaled(sample, scaled, exp, best_nbytes, !wins_tie) else {
+                return;
+            };
+            if size < best_nbytes || (size == best_nbytes && wins_tie) {
                 best_nbytes = size;
                 best_exp = exp;
             }
@@ -462,6 +459,31 @@ fn encoded_bytes_for_range<I: PrimInt + ToPrimitive>(len: usize, bounds: Option<
     (len * bits).div_ceil(8)
 }
 
+/// Copies the values `plan` selects into an array on the stack and returns it with the count.
+///
+/// For an input longer than [`SAMPLE_SIZE`] the plan has several equal runs. They are interleaved,
+/// so each chunk of eight scored by [`estimate_scaled`] holds one value from every run instead of
+/// one run's neighbours. Neighbouring values tend to encode close together, which would make the
+/// first range check see a narrow range and bound nothing. A shorter input is one run and keeps its
+/// order. The pair's size does not depend on the order.
+#[inline]
+fn gather_interleaved<T: ALPFloat>(values: &[T], plan: &SamplePlan) -> ([T; SAMPLE_SIZE], usize) {
+    let mut sample = [T::zero(); SAMPLE_SIZE];
+    let runs = plan.ranges().len();
+    debug_assert!(
+        plan.ranges()
+            .windows(2)
+            .all(|pair| pair[0].len() == pair[1].len()),
+        "slot `offset * runs + run` needs runs of equal length"
+    );
+    for (run, range) in plan.ranges().iter().enumerate() {
+        for (offset, &value) in values[range.clone()].iter().enumerate() {
+            sample[offset * runs + run] = value;
+        }
+    }
+    (sample, plan.count())
+}
+
 /// Returns the exact estimate, or `None` once a lower bound exceeds `limit`.
 /// Candidates that could tie the limit must still be scored for exponent tie-breaking.
 #[inline]
@@ -472,7 +494,6 @@ fn estimate_encoded_size_within<T: ALPFloat>(
 ) -> Option<usize> {
     let mut tally = Tally::<T> {
         kept: None,
-        all: None,
         patch_count: 0,
     };
 
@@ -481,7 +502,7 @@ fn estimate_encoded_size_within<T: ALPFloat>(
     for chunk in chunks {
         tally.score(chunk, &chunk.map(|value| value * power), exponents, limit)?;
         // Check after each full chunk to avoid paying for range scoring at every sample.
-        if tally.exceeds(values.len(), limit) {
+        if tally.exceeds(values.len(), limit, false) {
             return None;
         }
     }
@@ -492,43 +513,78 @@ fn estimate_encoded_size_within<T: ALPFloat>(
     }
     tally.score(remainder, scaled, exponents, limit)?;
 
-    Some(tally.size(values.len()))
+    Some(tally.size(values.len(), || {
+        let mut all = None;
+        for &value in values {
+            update_bounds(&mut all, T::encode_single_unchecked(value, exponents));
+        }
+        all
+    }))
 }
 
 /// [`estimate_encoded_size_within`] for the search, which has `scaled`, the values already
 /// multiplied by `10^e`, so that the pairs sharing an `e` can reuse one scaling.
+///
+/// With `tie_loses` set the pair would lose a tie at `limit`, so it also returns `None` as soon as
+/// its size is known to reach `limit`, not only once it exceeds it.
 #[inline]
 fn estimate_scaled<T: ALPFloat>(
     values: &[T],
     scaled: &[T],
     exponents: Exponents,
     limit: usize,
+    tie_loses: bool,
 ) -> Option<usize> {
     debug_assert_eq!(values.len(), scaled.len());
     let mut tally = Tally::<T> {
         kept: None,
-        all: None,
         patch_count: 0,
     };
 
     let (chunks, remainder) = values.as_chunks::<8>();
     let (scaled_chunks, scaled_remainder) = scaled.as_chunks::<8>();
-    for (chunk, scaled) in chunks.iter().zip(scaled_chunks) {
-        tally.score(chunk, scaled, exponents, limit)?;
+    for (n, (chunk, scaled)) in chunks.iter().zip(scaled_chunks).enumerate() {
+        if n == 0 {
+            // A pair that cannot win is usually clear after a few values, and this saves the
+            // rest of the first chunk.
+            let (head, tail) = chunk.split_at(EARLY_CHECK);
+            let (scaled_head, scaled_tail) = scaled.split_at(EARLY_CHECK);
+            tally.score(head, scaled_head, exponents, limit)?;
+            if tally.exceeds(values.len(), limit, tie_loses) {
+                return None;
+            }
+            tally.score(tail, scaled_tail, exponents, limit)?;
+        } else {
+            tally.score(chunk, scaled, exponents, limit)?;
+        }
         // Check after each full chunk to avoid paying for range scoring at every sample.
-        if tally.exceeds(values.len(), limit) {
+        if tally.exceeds(values.len(), limit, tie_loses) {
             return None;
         }
     }
     tally.score(remainder, scaled_remainder, exponents, limit)?;
 
-    Some(tally.size(values.len()))
+    // When every value is an exception, they alone cost this much, whatever the range turns out
+    // to be.
+    if tie_loses
+        && tally.patch_count == values.len()
+        && tally.patch_count * patch_bytes::<T>() == limit
+    {
+        return None;
+    }
+    Some(tally.size(values.len(), || {
+        let inverse = T::IF10[exponents.f as usize];
+        let mut all = None;
+        for &scaled in scaled {
+            update_bounds(&mut all, (scaled * inverse).fast_round().as_int());
+        }
+        all
+    }))
 }
 
 /// The running state of scoring one pair over the sample.
 struct Tally<T: ALPFloat> {
     kept: Option<(T::ALPInt, T::ALPInt)>,
-    all: Option<(T::ALPInt, T::ALPInt)>,
     patch_count: usize,
 }
 
@@ -549,7 +605,6 @@ impl<T: ALPFloat> Tally<T> {
         let inverse = T::IF10[exponents.f as usize];
         for (&value, &scaled) in values.iter().zip(scaled) {
             let encoded = (scaled * inverse).fast_round().as_int();
-            update_bounds(&mut self.all, encoded);
             if T::decode_single(encoded, exponents).is_eq(value) {
                 update_bounds(&mut self.kept, encoded);
             } else {
@@ -562,23 +617,27 @@ impl<T: ALPFloat> Tally<T> {
         Some(())
     }
 
-    /// Whether the final size must exceed `limit`. Once any value round-trips, the final range
-    /// includes all kept values seen so far. Its bit width and the patch count can only grow.
-    /// Never rejects a possible tie.
+    /// Whether the final size must exceed `limit`, or reach it when `tie_loses`. Once any value
+    /// round-trips, the final range includes all kept values seen so far. Its bit width and the
+    /// patch count can only grow.
     #[inline(always)]
-    fn exceeds(&self, len: usize, limit: usize) -> bool {
-        limit != usize::MAX
-            && self.kept.is_some()
-            && encoded_bytes_for_range(len, self.kept) + self.patch_count * patch_bytes::<T>()
-                > limit
+    fn exceeds(&self, len: usize, limit: usize, tie_loses: bool) -> bool {
+        if limit == usize::MAX || self.kept.is_none() {
+            return false;
+        }
+        let bound = encoded_bytes_for_range(len, self.kept) + self.patch_count * patch_bytes::<T>();
+        bound > limit || (tie_loses && bound == limit)
     }
 
-    /// The exact size of a pair of `len` values, once all of them are scored.
+    /// The exact size of a pair of `len` values, once all of them are scored. `all` computes the
+    /// range of every encoded value, kept or not.
+    ///
+    /// `encode` fills patched slots within the kept range, unless every value is patched, which
+    /// is rare enough to take that range in a second pass instead of tracking it for every value.
     #[inline(always)]
-    fn size(&self, len: usize) -> usize {
-        // `encode` fills patched slots within the kept range, unless every value is patched.
+    fn size(&self, len: usize, all: impl FnOnce() -> Option<(T::ALPInt, T::ALPInt)>) -> usize {
         let range = if self.patch_count == len {
-            self.all
+            all()
         } else {
             self.kept
         };
@@ -1123,6 +1182,31 @@ mod tests {
                     &vec![value as f32; len],
                     &format!("f32 {value} x {len}"),
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn interleaved_sample_holds_the_planned_values() {
+        for len in [0, 1, 7, 63, 64, 65, 100, 1000, 4097] {
+            let values: Vec<f64> = (0..len).map(|i| i as f64).collect();
+            let plan = SamplePlan::subsample(len, SAMPLE_SIZE, SAMPLE_BLOCK);
+            let (sample, count) = gather_interleaved(&values, &plan);
+            let mut gathered = sample[..count].to_vec();
+            let mut planned: Vec<f64> = plan.iter(&values).copied().collect();
+            gathered.sort_by(f64::total_cmp);
+            planned.sort_by(f64::total_cmp);
+            assert_eq!(gathered, planned, "len {len}");
+            if len > SAMPLE_SIZE {
+                // Slot `offset * runs + run` holds offset `offset` of run `run`.
+                for (run, range) in plan.ranges().iter().enumerate() {
+                    for offset in 0..range.len() {
+                        assert_eq!(
+                            sample[offset * plan.ranges().len() + run],
+                            (range.start + offset) as f64
+                        );
+                    }
+                }
             }
         }
     }
